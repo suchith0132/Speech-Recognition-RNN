@@ -1,183 +1,329 @@
 
 import streamlit as st
 import torch
+import soundfile as sf
+import numpy as np
 import tempfile
+import subprocess
 import os
-from transformers import pipeline
+
+from transformers import AutoProcessor, AutoModelForCTC
+
+# -----------------------------------
+# PAGE CONFIGURATION
+# -----------------------------------
 
 st.set_page_config(
-    page_title="SpeechRecon",
+    page_title="SpeechRecon AI",
     page_icon="🎙️",
     layout="wide"
 )
 
-# Custom styling
+# -----------------------------------
+# DESIGN
+# -----------------------------------
+
 st.markdown("""
 <style>
 .stApp {
-    background: linear-gradient(135deg, #DDF2FF, #FFF9F0, #FFE1D2);
+    background: linear-gradient(
+        135deg,
+        #DDF2FF,
+        #FFF9F0,
+        #FFE1D2
+    );
     color: #17365D;
 }
-h1, h2, h3, p, label {
-    color: #17365D !important;
-}
-.main-title {
-    text-align: center;
-    font-size: 42px;
-    font-weight: 800;
-    color: #315F85;
-}
-.subtitle {
-    text-align: center;
-    font-size: 18px;
-    color: #55758D;
-}
-.stButton > button {
-    background: linear-gradient(90deg, #87CEEB, #FFB38A);
+
+h1, h2, h3 {
     color: #17365D;
-    border: none;
+}
+
+.stButton button {
+    background-color: #8BCDF2;
+    color: #17365D;
     border-radius: 12px;
-    padding: 12px 25px;
+    border: none;
     font-weight: bold;
+    padding: 10px 20px;
 }
-.result-card {
-    background: rgba(255,255,255,0.85);
-    padding: 22px;
-    border-radius: 16px;
-    border: 1px solid #B9DFF5;
+
+.stButton button:hover {
+    background-color: #F7BFA9;
+    color: #17365D;
+}
+
+.result-box {
+    background-color: #FFF9F0;
+    padding: 20px;
+    border-radius: 15px;
+    border: 1px solid #F7C9B8;
+    color: #17365D;
 }
 </style>
 """, unsafe_allow_html=True)
 
-# Load speech recognition model
-@st.cache_resource
-def load_model():
-    device = 0 if torch.cuda.is_available() else -1
+# -----------------------------------
+# TITLE
+# -----------------------------------
 
-    recognizer = pipeline(
-        "automatic-speech-recognition",
-        model="openai/whisper-small",
-        device=device
-    )
-    return recognizer
+st.title("🎙️ SpeechRecon AI")
+st.subheader("Multilingual Speech Recognition System")
 
-# Header
-st.markdown(
-    '<div class="main-title">🎙️ SpeechRecon</div>',
-    unsafe_allow_html=True
+st.write(
+    "Convert spoken audio into written text "
+    "using Meta's Massively Multilingual Speech model."
 )
 
-st.markdown(
-    '<div class="subtitle">Speech Recognition Using Deep Learning</div>',
-    unsafe_allow_html=True
+st.info(
+    "Select the language spoken in your audio. "
+    "The model does not automatically detect the language."
 )
 
-st.write("")
-st.divider()
+# -----------------------------------
+# LANGUAGE SELECTION
+# -----------------------------------
 
-# Language selection
-st.subheader("🌐 Select Your Language")
-
-language = st.selectbox(
-    "Choose the language of your audio",
-    ["English", "Kannada"]
-)
-
-language_code = {
-    "English": "english",
-    "Kannada": "kannada"
+languages = {
+    "English": "eng",
+    "Kannada": "kan",
+    "Hindi": "hin",
+    "Tamil": "tam",
+    "Telugu": "tel",
+    "Malayalam": "mal",
+    "Bengali": "ben",
+    "Gujarati": "guj",
+    "Marathi": "mar",
+    "Punjabi": "pan",
+    "Urdu": "urd",
+    "Arabic": "ara",
+    "French": "fra",
+    "German": "deu",
+    "Spanish": "spa",
+    "Italian": "ita",
+    "Portuguese": "por",
+    "Japanese": "jpn",
+    "Korean": "kor",
+    "Russian": "rus",
+    "Dutch": "nld",
+    "Swahili": "swh"
 }
 
-# Audio upload
-st.subheader("🎧 Upload Your Audio")
+language_options = list(languages.keys()) + ["Other language"]
 
-uploaded_audio = st.file_uploader(
-    "Choose an audio file",
-    type=["wav", "mp3", "m4a"]
+selected_language = st.selectbox(
+    "Select spoken language",
+    language_options
 )
 
-if uploaded_audio:
-    st.audio(uploaded_audio)
+if selected_language == "Other language":
+    language_code = st.text_input(
+        "Enter the MMS language code (ISO 639-3)",
+        placeholder="Example: eng"
+    ).strip().lower()
+else:
+    language_code = languages[selected_language]
 
-# Audio recording
-st.subheader("🎤 Record Your Voice")
+# -----------------------------------
+# LOAD MMS MODEL
+# -----------------------------------
 
-recorded_audio = st.audio_input("Click to record")
+MODEL_ID = "facebook/mms-1b-all"
 
-# Choose audio
-audio = recorded_audio if recorded_audio else uploaded_audio
+@st.cache_resource(show_spinner=False)
+def load_model(lang_code):
 
-st.divider()
+    processor = AutoProcessor.from_pretrained(
+        MODEL_ID
+    )
 
-# Recognition
-st.subheader("✨ Speech Recognition")
+    processor.tokenizer.set_target_lang(lang_code)
 
-if st.button("🚀 Convert Speech to Text", use_container_width=True):
+    model = AutoModelForCTC.from_pretrained(
+        MODEL_ID,
+        target_lang=lang_code,
+        ignore_mismatched_sizes=True
+    )
 
-    if audio is None:
+    device = torch.device("cpu")
+    model.to(device)
+    model.eval()
+
+    return processor, model, device
+
+# -----------------------------------
+# AUDIO INPUT
+# -----------------------------------
+
+st.markdown("### Upload or Record Audio")
+
+uploaded_audio = st.file_uploader(
+    "Upload an audio file",
+    type=["wav", "mp3", "m4a", "ogg", "flac"]
+)
+
+recorded_audio = st.audio_input(
+    "Or record your voice"
+)
+
+# -----------------------------------
+# SPEECH RECOGNITION
+# -----------------------------------
+
+def transcribe_audio(audio_bytes, filename, lang_code):
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+
+        input_path = os.path.join(
+            temp_dir, filename
+        )
+
+        output_path = os.path.join(
+            temp_dir, "converted.wav"
+        )
+
+        with open(input_path, "wb") as file:
+            file.write(audio_bytes)
+
+        # Convert audio to mono, 16 kHz WAV
+        process = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i", input_path,
+                "-ac", "1",
+                "-ar", "16000",
+                output_path
+            ],
+            capture_output=True,
+            text=True
+        )
+
+        if process.returncode != 0:
+            raise RuntimeError(
+                "Audio conversion failed: " + process.stderr[-1500:]
+            )
+
+        audio, sample_rate = sf.read(
+            output_path,
+            dtype="float32"
+        )
+
+        if audio.ndim > 1:
+            audio = np.mean(audio, axis=1)
+
+        if sample_rate != 16000:
+            raise ValueError(
+                "Audio must be converted to 16 kHz."
+            )
+
+        processor, model, device = load_model(lang_code)
+
+        inputs = processor(
+            audio,
+            sampling_rate=16000,
+            return_tensors="pt"
+        )
+
+        inputs = {
+            key: value.to(device)
+            for key, value in inputs.items()
+        }
+
+        with torch.inference_mode():
+            logits = model(**inputs).logits
+
+        predicted_ids = torch.argmax(
+            logits,
+            dim=-1
+        )
+
+        transcription = processor.batch_decode(
+            predicted_ids
+        )[0]
+
+        return transcription.strip()
+
+
+# -----------------------------------
+# CONVERT BUTTON
+# -----------------------------------
+
+audio_file = (
+    recorded_audio
+    if recorded_audio is not None
+    else uploaded_audio
+)
+
+if audio_file is not None:
+    st.audio(audio_file)
+
+if st.button(
+    "Convert Speech to Text",
+    use_container_width=True
+):
+
+    if not language_code:
+        st.warning("Please select or enter a language code.")
+
+    elif audio_file is None:
         st.warning("Please upload or record an audio file.")
 
     else:
-        temp_path = None
-
         try:
-            with st.spinner("Loading AI model and recognizing speech..."):
+            with st.spinner(
+                "Loading multilingual model and processing audio. "
+                "The first model download may take several minutes..."
+            ):
 
-                recognizer = load_model()
+                audio_bytes = audio_file.getvalue()
 
-                suffix = os.path.splitext(audio.name)[1] if hasattr(audio, "name") else ".wav"
-
-                with tempfile.NamedTemporaryFile(
-                    delete=False,
-                    suffix=suffix
-                ) as temp_file:
-                    temp_file.write(audio.getvalue())
-                    temp_path = temp_file.name
-
-                result = recognizer(
-                    temp_path,
-                    generate_kwargs={
-                        "language": language_code[language],
-                        "task": "transcribe"
-                    }
+                filename = getattr(
+                    audio_file,
+                    "name",
+                    "recording.wav"
                 )
 
-                recognized_text = result["text"].strip()
+                result = transcribe_audio(
+                    audio_bytes,
+                    filename,
+                    language_code
+                )
 
             st.success("Speech recognition completed!")
 
+            st.markdown("### Recognized Text")
+
             st.markdown(
-                '<div class="result-card">',
+                f'<div class="result-box">{result}</div>',
                 unsafe_allow_html=True
             )
 
-            st.subheader("📝 Recognized Text")
-
-            st.write(recognized_text)
-
-            st.markdown("</div>", unsafe_allow_html=True)
-
             st.download_button(
-                "⬇️ Download Transcript",
-                data=recognized_text,
-                file_name="speech_transcript.txt",
+                "Download Transcript",
+                data=result,
+                file_name="speech_transcription.txt",
                 mime="text/plain",
                 use_container_width=True
             )
 
-        except Exception as e:
-            st.error(f"Recognition failed: {e}")
-            st.info(
-                "Check your internet connection and ensure "
-                "FFmpeg is installed if audio decoding fails."
+        except Exception as error:
+            st.error(
+                f"Recognition failed: {str(error)}"
             )
 
-        finally:
-            if temp_path and os.path.exists(temp_path):
-                os.remove(temp_path)
+            st.info(
+                "Check the language code, model availability, "
+                "audio format and available memory."
+            )
 
-st.divider()
+# -----------------------------------
+# FOOTER
+# -----------------------------------
+
+st.markdown("---")
 
 st.caption(
-    "SpeechRecon | Powered by Deep Learning | English + Kannada"
+    "SpeechRecon AI | Multilingual Speech Recognition | "
+    "Powered by Meta MMS"
 )
